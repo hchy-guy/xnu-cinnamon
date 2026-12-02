@@ -106,16 +106,16 @@ module_param(xo_compat, int, 0444);
 static char *el0_fips_sha256 = "";
 module_param(el0_fips_sha256, charp, 0444);
 
-__attribute__((target("branch-protection=none"), noreturn))
+/* fki_pac_swap failed in an EL0 upcall: said here (XNU's keys may still be loaded); world.S then ends the run */
+__attribute__((target("branch-protection=none")))
 void xnu_world_pac_abort_el0(int err);
-__attribute__((target("branch-protection=none"), noreturn))
+__attribute__((target("branch-protection=none")))
 void xnu_world_pac_abort_el0(int err)
 {
-	static const char msg[] = "xnu: FATAL: fki_pac_swap failed in EL0 upcall\n";
+	static const char msg[] = "xnu: fki_pac_swap failed in EL0 upcall; ending the run\n";
 
 	(void)err;
 	fki_log_alert(msg, sizeof(msg) - 1);
-	BUG();
 }
 
 static struct xnu_image img;
@@ -160,10 +160,22 @@ static int hostdisk_rw;
 module_param(hostdisk, charp, 0444);
 module_param(hostdisk_rw, int, 0444);
 static void *hd_file; static fki_u64 hd_size;
-/* Console input for XNU's /dev/console: bytes appended to this host file are typed in (LINUX64_CALL_CONSOLE_READ) */
-static char *console_in;
-module_param(console_in, charp, 0444);
-static void *ci_file; static fki_u64 ci_off;
+/*
+ * fki's byte channels (fki.h: /dev/xnu-chan0, /dev/xnu-chan1 on the host). Channel 0 is this module's: what a host
+ * process writes to it is typed into XNU's /dev/console (LINUX64_CALL_CONSOLE_READ). The others are XNU's to open
+ * (LINUX64_CALL_CHAN); xnu_chans has a bit for each one it has open. XNU opens and closes its channels one at a
+ * time (bsd/kern/linux64_host.c), so the bits change one at a time.
+ */
+#define CONSOLE_CHAN 0
+static int console_open;
+static volatile unsigned int xnu_chans;
+/*
+ * The host's events for XNU (fki_events()): at the return of every call on XNU's CPU 0, the events of XNU's channels
+ * go into its linux64_host_events and that CPU's linux64_ipi_pending word is set (linux64_abi.h).
+ */
+static volatile unsigned int *xnu_host_events, *xnu_ipi_pending;
+_Static_assert(FKI_CHANNELS <= LINUX64_CHANNELS && FKI_EVENT_CHAN(1) == LINUX64_EVENT_CHAN(1) &&
+	       FKI_CHAN_OPEN == LINUX64_CHAN_OPEN && FKI_CHAN_HUP == LINUX64_CHAN_HUP, "fki's channels are linux64_abi.h's");
 /*
  * Input events for XnuInput (kexts/XnuInput): a host file of 8-byte records {u16 type, u16 code, s32 value} as Linux's evdev
  * (tools/hosted/xnu-input.py appends them); LINUX64_CALL_INPUT_READ reads the whole records written since the load.
@@ -173,7 +185,7 @@ module_param(input_in, charp, 0444);
 static char *keystore;		/* the hosted keystore's file (XnuEAN's EAN blobs): read and written through LINUX64_CALL_KEYSTORE_RW */
 module_param(keystore, charp, 0444);
 static void *ks_file;
-/* The hosted system's block disk (kexts/XnuDisk: IOKit media, e.g. an APFS container), read-write (LINUX64_CALL_DISK_SIZE, _RW) */
+/* The hosted system's block disk (kexts/XnuDisk: IOKit media, e.g. an APFS container), read-write (LINUX64_CALL_DISK_SIZE, _RW, _SYNC) */
 static char *disk;
 module_param(disk, charp, 0444);
 static void *dk_file; static fki_u64 dk_size;
@@ -193,6 +205,19 @@ module_param(preboot_uuid, charp, 0444);
 static char *root_uuid;
 module_param(root_uuid, charp, 0444);
 static char root_matching[256];
+/* One of the three as XNU takes it (uuid_parse: kern.bootuuid, kern.apfsprebootuuid): 8-4-4-4-12 hexadecimal digits; an empty one is none */
+static int uuid_ok(const char *s)
+{
+	int i;
+
+	if (!s || !s[0]) return 1;
+	for (i = 0; s[i] && i < 36; i++) {
+		char c = s[i];
+		if (i == 8 || i == 13 || i == 18 || i == 23 ? c != '-' : !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')))
+			return 0;
+	}
+	return i == 36 && !s[i];
+}
 static void *in_file; static fki_u64 in_off;
 struct xnu_world xnu_W;
 
@@ -200,8 +225,8 @@ static void logs(const char *s) { fki_log(s, x_strlen(s)); }
 static void logs_alert(const char *s) { fki_log_alert(s, x_strlen(s)); }
 static void logkv(const char *k, u64_t v)
 {
-	char buf[96]; char *p = buf;
-	while (*k) *p++ = *k++;
+	char buf[128]; char *p = buf;
+	while (*k && p < buf + sizeof(buf) - 20) *p++ = *k++;	/* the value's " 0x", 16 digits and NUL always fit: a longer key is cut */
 	*p++ = ' '; *p++ = '0'; *p++ = 'x';
 	for (int i = 60; i >= 0; i -= 4) *p++ = "0123456789abcdef"[(v >> i) & 15];
 	*p = 0;
@@ -315,6 +340,11 @@ static unsigned long kfault_moved;	/* kernel faults whose vm_fault came back on 
 
 #define XNU_VA_LO 0xffffffe000000000ULL
 #define XNU_VA_HI 0xfffffffc00000000ULL
+/*
+ * XNU takes less memory than half of that window, the image and the boot data included (56 GiB): from there its
+ * arm_vm_init panics ("Unsupported memory configuration").
+ */
+#define XNU_MEM_MAX ((XNU_VA_HI - XNU_VA_LO) / 2)
 /*
  * A kernel fault XNU's vm_fault should resolve is not resolved here, inside Linux's exception handler (a kprobe: no
  * sleeping, no rescheduling, and a nested fault in it is a missed kprobe and an oops), because vm_fault may page in
@@ -449,9 +479,14 @@ static int xnu_fault(unsigned long far, unsigned long esr, void *regs)
 		unsigned long *fp = (unsigned long *)fki_regs_reg(regs, 29);
 		for (int i = 0; i < 12 && fp && !((unsigned long)fp & 15) && (unsigned long)fp >= XNU_VA_LO &&
 		    (unsigned long)fp < XNU_VA_HI; i++) {
-			logkv("xnu:   frame", fp[1] | 0xffffff8000000000ul);
-			if ((unsigned long *)fp[0] <= fp) break;
-			fp = (unsigned long *)fp[0];
+			fki_u64 w0, w1;
+			/* a frame that is not mapped ends the walk (XNU's stack may be what went wrong): read directly it
+			 * faulted here, in the exception handler with XNU's keys loaded, the oops this path is there to avoid */
+			if (fki_high_read_u64x2((unsigned long)fp, &w0, &w1) != 0)
+				break;
+			logkv("xnu:   frame", w1 | 0xffffff8000000000ul);
+			if ((unsigned long *)w0 <= fp) break;
+			fp = (unsigned long *)w0;
 		}
 	}
 	fki_regs_set_pc(regs, (unsigned long)xnu_world_fault_abort);
@@ -589,6 +624,91 @@ static int stop_park(int me)	/* 1: the run is abandoned, do not return to XNU */
 	}
 }
 
+/*
+ * Before a call on XNU's CPU 0 returns to XNU: the host's events for XNU's channels, into XNU's memory, where XNU
+ * takes them with that CPU's interrupts (linux64_ipi_take: after its idle and preempted calls, and wherever its kernel
+ * turns its interrupts back on). After every call, not only those two: a call that let Linux run (disk I/O) may have
+ * run the very process that raised the event, on this CPU, where fki's kick found no foreign kernel to interrupt.
+ */
+static void host_events_post(unsigned slot)
+{
+	unsigned int ev;
+
+	if (linux_cpu_of_slot[slot] != 0)
+		return;
+	ev = fki_events() & xnu_chans;	/* taken whatever they are: fki_idle_until() does not sleep on one that is pending */
+	if (!ev || !xnu_host_events)
+		return;
+	/* XNU takes the events on whichever of its CPUs gets to them first (an exchange with 0): or them in, in one step */
+	__atomic_fetch_or(xnu_host_events, ev, __ATOMIC_RELEASE);
+	__atomic_store_n(&xnu_ipi_pending[slot], 1, __ATOMIC_RELEASE);
+}
+
+/*
+ * The console's input: what the host's processes write to channel 0, one after another (`printf 'ls\n' >
+ * /dev/xnu-chan0` opens, writes and closes). Each one's close is the end of a stream for this end, which stays open for
+ * the whole run: when it has read all of it, it begins again in one step, and the next process's write, which found no
+ * room until then, goes. It never finds this end closed in between, where it would be refused.
+ */
+static long console_input(void *buf, unsigned long len)
+{
+	unsigned long in, out;
+	long n = fki_chan_read(CONSOLE_CHAN, buf, len);
+
+	if (n == 0 && (fki_chan_state(CONSOLE_CHAN, &in, &out) & FKI_CHAN_HUP) && !in)
+		fki_chan_reopen(CONSOLE_CHAN);
+	return n;
+}
+
+/* XNU's end of a channel: LINUX64_CALL_CHAN. The result, or a negative errno. */
+static long xnu_chan(struct linux64_chan_req *q)
+{
+	unsigned int n = q->chan, bit;
+	unsigned long in = 0, out = 0;
+	long r;
+
+	if (n >= FKI_CHANNELS)
+		return -19;
+	bit = 1U << n;
+	if (q->op == LINUX64_CHAN_OP_OPEN) {
+		if (xnu_chans & bit)
+			return -16;
+		xnu_chans |= bit;	/* before the end is open: an event of its first moments is XNU's already */
+		r = fki_chan_open(n);
+		if (r)
+			xnu_chans &= ~bit;
+		return r;
+	}
+	if (!(xnu_chans & bit))		/* not XNU's: the console's, or one it has not opened */
+		return -9;
+	switch (q->op) {
+	case LINUX64_CHAN_OP_CLOSE:
+		fki_chan_close(n);
+		xnu_chans &= ~bit;
+		return 0;
+	case LINUX64_CHAN_OP_READ:
+		return fki_chan_read(n, q->buf, (unsigned long)q->len);
+	case LINUX64_CHAN_OP_WRITE:
+		return fki_chan_write(n, q->buf, (unsigned long)q->len);
+	case LINUX64_CHAN_OP_STATE:
+		r = fki_chan_state(n, &in, &out);
+		q->in = in;
+		q->out = out;
+		return r;
+	}
+	return -22;
+}
+
+/* The run is over, or the module goes: XNU's ends close (their devices read the end of the stream) */
+static void xnu_chans_close(void)
+{
+	for (unsigned int n = 0; n < FKI_CHANNELS; n++)
+		if (xnu_chans & (1U << n)) {
+			fki_chan_close(n);
+			xnu_chans &= ~(1U << n);
+		}
+}
+
 /* XNU calls into the host: enum linux64_call (linux64_abi.h); a non-zero return ends the run */
 static long xnu_hook_body(unsigned long call, unsigned long a1, unsigned long a2);
 long xnu_hook(unsigned long call, unsigned long a1, unsigned long a2)
@@ -627,7 +747,10 @@ long xnu_hook(unsigned long call, unsigned long a1, unsigned long a2)
 		logs("xnu: run stopped by the host (stop_run)");
 		r = 1;
 	}
-	if (!r) hot->in_xnu_state = 1;
+	if (!r) {
+		host_events_post(in_s);
+		hot->in_xnu_state = 1;
+	}
 	return r;
 }
 
@@ -864,23 +987,27 @@ static long xnu_hook_body(unsigned long call, unsigned long a1, unsigned long a2
 		fki_icache_flush(a1, a2);
 		return 0;
 	}
-	if (call == LINUX64_CALL_CONSOLE_READ) {		/* console input: new bytes of console_in */
+	if (call == LINUX64_CALL_CONSOLE_READ) {		/* console input: what the host wrote to channel 0, 0 when nothing waits */
 		struct linux64_buf_req *q = (struct linux64_buf_req *)a1;
 		if (!q) return 0;
-		q->result = 0;
-		if (ci_file) {
-			long n = fki_file_rw(ci_file, 0, q->buf, (unsigned long)q->len, ci_off);
-			if (n > 0) { ci_off += n; q->result = n; }
-		}
+		q->result = console_open ? console_input(q->buf, (unsigned long)q->len) : 0;
+		return 0;
+	}
+	if (call == LINUX64_CALL_CHAN) {		/* one of XNU's byte channels: q->result = the op's result or -errno */
+		struct linux64_chan_req *q = (struct linux64_chan_req *)a1;
+		if (q) q->result = xnu_chan(q);
 		return 0;
 	}
 	if (call == LINUX64_CALL_INPUT_READ) {		/* input events: whole 8-byte records of input_in, into q->buf */
 		struct linux64_buf_req *q = (struct linux64_buf_req *)a1;
 		if (!q) return 0;
 		q->result = 0;
-		if (in_file && q->len >= 8) {
+		if (!in_file)		/* no input_in (or it did not open): no event will come, and XnuInput stops asking */
+			q->result = -19;
+		else if (q->len >= 8) {
 			long n = fki_file_rw(in_file, 0, q->buf, (unsigned long)(q->len & ~7ULL), in_off);
-			if (n > 0) { n &= ~7L; in_off += n; q->result = n; }
+			if (n > 0) { n &= ~7L; in_off += n; }
+			q->result = n;
 		}
 		return 0;
 	}
@@ -911,6 +1038,10 @@ static long xnu_hook_body(unsigned long call, unsigned long a1, unsigned long a2
 		struct linux64_rw_req *q = (struct linux64_rw_req *)a1;
 		if (q) q->result = dk_file ? fki_file_rw(dk_file, (int)q->write, q->buf, (unsigned long)q->len, q->off) : -6;
 		if (q && q->result > 0) acct_disk_slot[this_slot()] += (unsigned long)q->result;
+		return 0;
+	}
+	if (call == LINUX64_CALL_DISK_SYNC) {		/* the block disk's file to stable storage: *a1 = 0 or -errno */
+		if (a1) *(long long *)a1 = dk_file ? fki_file_sync(dk_file) : -6;
 		return 0;
 	}
 	if (call == LINUX64_CALL_KEYSTORE_RW) {		/* the keystore file: q->result = bytes moved or -errno */
@@ -1056,13 +1187,10 @@ static long xnu_hook_body(unsigned long call, unsigned long a1, unsigned long a2
 			for (i = 0; i < 24 && fp && !((unsigned long)fp & 15) &&
 			     (unsigned long)fp >= fp_lo && (unsigned long)fp + 16 <= fp_hi; i++) {
 				fki_u64 w0, w1;
-				if (el0_mode) {
-					if (fki_high_read_u64x2((unsigned long)fp, &w0, &w1) != 0)
-						break;
-				} else {
-					w0 = fp[0];
-					w1 = fp[1];
-				}
+				/* on either host: a frame that is not mapped ends the walk (a panic's stack may be damaged; read
+				 * directly, Linux oopsed here with interrupts off in place of the panic's report) */
+				if (fki_high_read_u64x2((unsigned long)fp, &w0, &w1) != 0)
+					break;
 				unsigned long lr = (unsigned long)w1 | 0xffffff8000000000ul;
 				unsigned long *next = (unsigned long *)w0;
 				logkv("xnu:   frame", lr);
@@ -1176,6 +1304,11 @@ static struct boot_args_v2 *build_boot(unsigned char *base_va, u64_t phys, u64_t
 	struct adt a;
 	static unsigned char seed[256];
 
+	/* (ram_mb alone is below it: xnu_init) */
+	if (size >= XNU_MEM_MAX) {
+		logkv("xnu: ram_mb with the image and the boot data is more than XNU takes, by (bytes)", size - XNU_MEM_MAX + 1);
+		return 0;
+	}
 	fki_random(seed, sizeof(seed));
 	/*
 	 * XNU identifies its CPUs by MPIDR: its CPU 0 runs here, bound to Linux CPU 0; CPUs 1 .. cpus-1 are Linux's of the
@@ -1227,10 +1360,11 @@ static struct boot_args_v2 *build_boot(unsigned char *base_va, u64_t phys, u64_t
 		x_memcpy(root_matching + sizeof(pre) - 1, root_uuid, 36);
 		x_memcpy(root_matching + sizeof(pre) - 1 + 36, post, sizeof(post));
 	}
-	adt_node(&a, 22 + (boot_uuid ? 1 : 0) + (preboot_uuid ? 1 : 0) + (root_matching[0] ? 1 : 0), 3);	/* /chosen */
+	/* (an empty boot_uuid went in as it was, and XNU waited for the root volume of that UUID) */
+	adt_node(&a, 22 + (boot_uuid && boot_uuid[0] ? 1 : 0) + (preboot_uuid && preboot_uuid[0] ? 1 : 0) + (root_matching[0] ? 1 : 0), 3);	/* /chosen */
 	if (root_matching[0]) adt_prop_str(&a, "root-matching", root_matching);
-	if (boot_uuid) adt_prop_str(&a, "boot-uuid", boot_uuid);
-	if (preboot_uuid) adt_prop_str(&a, "apfs-preboot-uuid", preboot_uuid);
+	if (boot_uuid && boot_uuid[0]) adt_prop_str(&a, "boot-uuid", boot_uuid);
+	if (preboot_uuid && preboot_uuid[0]) adt_prop_str(&a, "apfs-preboot-uuid", preboot_uuid);
 	adt_prop_str(&a, "name", "chosen");
 	adt_prop_u64(&a, "dram-base", phys);
 	adt_prop_u64(&a, "dram-size", size);
@@ -1271,7 +1405,8 @@ static struct boot_args_v2 *build_boot(unsigned char *base_va, u64_t phys, u64_t
 	adt_node(&a, 1 + (rd_size ? 1 : 0) + (tc_size ? 1 : 0), 0);	/* /chosen/memory-map (no AuxKC) */
 	adt_prop_str(&a, "name", "memory-map");
 	if (rd_size) {
-		u64_t rd[2] = { phys + off_rd, rd_size };
+		/* in whole 4 KB pages, as XNU makes md0 of it (IOFindBSDRoot: size >> 12): a last page's part was cut off the disk */
+		u64_t rd[2] = { phys + off_rd, (rd_size + 0xfff) & ~0xfffULL };
 		adt_prop(&a, "RAMDisk", rd, sizeof(rd));
 	}
 	if (tc_size) {
@@ -1397,8 +1532,15 @@ static struct boot_args_v2 *build_boot(unsigned char *base_va, u64_t phys, u64_t
 		if (x_strlen(ba->CommandLine) + x_strlen(a) < sizeof(ba->CommandLine))
 			x_memcpy(ba->CommandLine + x_strlen(ba->CommandLine), a, x_strlen(a) + 1);
 	}
-	if (bootargs && x_strlen(ba->CommandLine) + 1 + x_strlen(bootargs) < sizeof(ba->CommandLine)) {
+	if (bootargs) {
 		char *e = ba->CommandLine + x_strlen(ba->CommandLine);
+
+		/* (dropped whole and in silence before: the system came up without any of them and failed somewhere else) */
+		if (x_strlen(ba->CommandLine) + 1 + x_strlen(bootargs) >= sizeof(ba->CommandLine)) {
+			logkv("xnu: bootargs do not fit in XNU's command line; characters it has left",
+			    sizeof(ba->CommandLine) - x_strlen(ba->CommandLine) - 2);
+			return 0;
+		}
 		*e++ = ' ';
 		x_memcpy(e, bootargs, x_strlen(bootargs) + 1);
 	}
@@ -1517,13 +1659,9 @@ static int monitor_fn(void *arg)
 					logkv("xnu:   lr at that call", w->xnu_regs[11]);
 					for (int f = 0; f < 16 && fp >= XNU_VA_LO && fp < XNU_VA_HI && !(fp & 7); f++) {
 						fki_u64 w0, w1;
-						if (el0_mode) {
-							if (fki_high_read_u64x2(fp, &w0, &w1) != 0)
-								break;
-						} else {
-							w0 = ((unsigned long *)fp)[0];
-							w1 = ((unsigned long *)fp)[1];
-						}
+						/* the frame pointer is from the CPU's last host call: that stack may be gone since */
+						if (fki_high_read_u64x2(fp, &w0, &w1) != 0)
+							break;
 						unsigned long next = (unsigned long)w0;
 						logkv("xnu:   frame", w1);
 						if (next <= fp || next - fp > 0x100000UL) break;
@@ -1560,16 +1698,25 @@ static int monitor_fn(void *arg)
 	return 0;
 }
 
-/* The framebuffer to fb_dump every fb_dump_ms (a host thread: plain Linux context, XNU keeps running on its CPU). */
+/* The framebuffer to fb_dump every fb_dump_ms (a host thread: plain Linux context, XNU keeps running on its CPU).
+ * Writes an 8-byte little-endian sequence counter at offset FB_SIZE (odd while writing, even when complete) so a
+ * reader mapping the file can reject half-written frames without breaking tools that read only 0..FB_SIZE. */
 static void *fb_thread;
 static int fb_fn(void *arg)
 {
 	void *f = fki_file_open(fb_dump, 1, 0);
+	u64_t seq = 0;
 	(void)arg;
 	if (!f) { logs("xnu: cannot open fb_dump (create the file first)"); return 0; }
 	while (!fki_thread_should_stop()) {
 		fki_msleep(fb_dump_ms);
+		seq++;
+		fki_file_pwrite(f, &seq, sizeof(seq), FB_SIZE);
+		__sync_synchronize();
 		fki_file_pwrite(f, (unsigned char *)img.region.va + fb_off, FB_SIZE, 0);
+		__sync_synchronize();
+		seq++;
+		fki_file_pwrite(f, &seq, sizeof(seq), FB_SIZE);
 	}
 	fki_file_close(f);
 	return 0;
@@ -2057,6 +2204,7 @@ static int enter_arm_init(struct boot_args_v2 *ba)
 		u64_t mh_unslid = 0;
 		int segs = macho_slide_header(&img, &mh_unslid);
 		logkv("xnu: load commands slid (segments)", (u64_t)segs);
+		if (segs < 0) return segs;
 	}
 	if (el0_mode)
 		el0_patch_image(&img);
@@ -2064,7 +2212,8 @@ static int enter_arm_init(struct boot_args_v2 *ba)
 	      a_slide = macho_sym(&img, "_linux64_slide"), a_el0 = macho_sym(&img, "_linux64_el0"),
 	      a_el0_caps = macho_sym(&img, "_linux64_el0_caps"),
 	      a_abi = macho_sym(&img, "_linux64_abi_version"),
-	      a_host_abi = macho_sym(&img, "_linux64_host_abi_version");
+	      a_host_abi = macho_sym(&img, "_linux64_host_abi_version"),
+	      a_events = macho_sym(&img, "_linux64_host_events"), a_pending = macho_sym(&img, "_linux64_ipi_pending");
 	logkv("xnu: arm_init at", a_init);
 	if (!a_init || !a_hook || !a_slide) { logs("xnu: arm_init or linux64_hook missing (kernel without the LINUX64 patch?)"); return -2; }
 	if ((a_init & 3) || !va_in_loaded_segs_prot(&img, a_init, 4, 5) ||
@@ -2087,6 +2236,13 @@ static int enter_arm_init(struct boot_args_v2 *ba)
 		return -22;
 	}
 	*(unsigned int *)a_host_abi = LINUX64_ABI_VERSION;
+	if (!a_events || (a_events & 3) || !va_in_loaded_segs_prot(&img, a_events, 4, 3) ||
+	    !a_pending || (a_pending & 3) || !va_in_loaded_segs_prot(&img, a_pending, LINUX64_CPU_SLOTS * 4, 3)) {
+		logs("xnu: _linux64_host_events or _linux64_ipi_pending missing or invalid (stale kernel incompatible with host ABI)");
+		return -22;
+	}
+	xnu_host_events = (volatile unsigned int *)a_events;
+	xnu_ipi_pending = (volatile unsigned int *)a_pending;
 	if (el0_mode) {
 		if (!a_el0 || !a_el0_caps ||
 		    (a_el0 & 3) || !va_in_loaded_segs_prot(&img, a_el0, 4, 3) ||
@@ -2155,8 +2311,21 @@ static int enter_arm_init(struct boot_args_v2 *ba)
 		}
 		xnu_kfault_recover = (void *)a_kfr;
 	}
-	if (!el0_mode && xnu_kfault && fki_fault_register(0xffffffe000000000ULL, 0xfffffffc00000000ULL, xnu_fault) == 0)
+	if (!el0_mode && xnu_kfault) {
+		/*
+		 * XNU's kernel takes page faults all the time (vm_fault on its kernel map). Where the host cannot hand them
+		 * over (fki's probe on Linux's fault path did not register on this kernel) the first one is a Linux oops with
+		 * XNU's keys and stack live: XNU is not started there.
+		 */
+		int ferr = fki_fault_register(0xffffffe000000000ULL, 0xfffffffc00000000ULL, xnu_fault);
+		if (ferr) {
+			logkv("xnu: the host cannot forward XNU's kernel faults: not starting, err", (u64_t)ferr);
+			fki_thread_stop(monitor); monitor = 0;
+			fki_thread_stop(fb_thread); fb_thread = 0;
+			return ferr;
+		}
 		logs("xnu: kernel faults on XNU addresses go to XNU's vm_fault");
+	}
 	if (!el0_mode) {
 		/*
 		 * XNU's user half starts as Linux's TTBR0. Its TCR stays Linux's (T0SZ 16, 4-level): a 4K XNU user pmap's
@@ -2204,6 +2373,9 @@ static int enter_arm_init(struct boot_args_v2 *ba)
 		fki_thread_stop(cpu_thread[c]);
 		cpu_thread[c] = 0;
 	}
+	xnu_host_events = 0;
+	xnu_ipi_pending = 0;
+	xnu_chans_close();
 	if (!el0_mode)
 		fki_fault_unregister();
 	logkv("xnu: kernel faults forwarded to XNU", kfaults);
@@ -2370,19 +2542,31 @@ static void xnu_cleanup(void)
 	if (hd_file) { fki_file_close(hd_file); hd_file = 0; }
 	if (ks_file) { fki_file_close(ks_file); ks_file = 0; }
 	if (dk_file) { fki_file_close(dk_file); dk_file = 0; }
-	if (ci_file) { fki_file_close(ci_file); ci_file = 0; }
+	xnu_host_events = 0;
+	xnu_ipi_pending = 0;
+	xnu_chans_close();
+	if (console_open) { fki_chan_close(CONSOLE_CHAN); console_open = 0; }
 	if (in_file) { fki_file_close(in_file); in_file = 0; }
 }
 
 static int __init xnu_init(void)
 {
 	const void *data; unsigned long size;
+	u64_t extra;
 	int err;
 
 	if (fki_version() != FKI_VERSION)
 		return -22;
-	if (ram_mb <= 0 || ram_mb > 65536)
+	/* (up to 65536 was taken, and the hosted kernel panicked on the memory once the host had found it) */
+	if (ram_mb <= 0 || (u64_t)ram_mb << 20 >= XNU_MEM_MAX) {
+		logkv("xnu: ram_mb must be 1 or more, and less than (MiB)", XNU_MEM_MAX >> 20);
 		return -22;
+	}
+	/* (one that is not: root_uuid was left out without a word, the two others went to XNU, which does not take them) */
+	if (!uuid_ok(root_uuid) || !uuid_ok(boot_uuid) || !uuid_ok(preboot_uuid)) {
+		logs("xnu: root_uuid, boot_uuid and preboot_uuid are UUIDs: 8-4-4-4-12 hexadecimal digits");
+		return -22;
+	}
 	el0_mode = !!(fki_caps() & FKI_CAP_EL0);
 	logkv("xnu: FKI caps", fki_caps());
 	if (el0_mode && !(fki_caps() & FKI_CAP_PAC)) {
@@ -2400,12 +2584,9 @@ static int __init xnu_init(void)
 		err = fki_blob_get(trustcache, &tc_data, &tc_size, &tc_blob);
 		if (err) { logkv("xnu: cannot read the trust cache, err", (u64_t)err); goto fail; }
 	}
-	if (console_in) {
-		fki_u64 sz = 0;
-		ci_file = fki_file_open(console_in, 0, &sz);
-		ci_off = sz;	/* only what is written after the load */
-		if (!ci_file) logs("xnu: cannot open console_in");
-	}
+	err = fki_chan_open(CONSOLE_CHAN);	/* (only what is written after the load: an end that opens has nothing to read) */
+	if (err) { logkv("xnu: cannot open the console's channel, err", (u64_t)err); goto fail; }
+	console_open = 1;
 	if (keystore) {
 		fki_u64 sz;
 		ks_file = fki_file_open(keystore, 1, &sz);
@@ -2429,7 +2610,13 @@ static int __init xnu_init(void)
 	}
 	err = fki_blob_get(image, &data, &size, &blob);
 	if (err) { logkv("xnu: cannot read image, err", (u64_t)err); goto fail; }
-	err = macho_load(&img, data, size, mode == 3 ? ~0UL : mode == 2 ? (unsigned long)ram_mb << 20 : 0);
+	/*
+	 * run_m2a's region (every mode but 1 and 3): the image, room for the boot data build_boot puts after it (run_m2b's
+	 * sum), then ram_mb. The RAM alone left a RAM disk or a framebuffer larger than it to be written past the region.
+	 */
+	extra = 0x60000 + BOOT_EXTRA + ((u64_t)ram_mb << 20);
+	if (extra < BOOT_EXTRA) { logs("xnu: ram_mb overflow"); err = -22; goto fail; }
+	err = macho_load(&img, data, size, mode == 3 ? ~0UL : mode == 1 ? 0 : (unsigned long)extra);
 	if (err) { logkv("xnu: load failed", (u64_t)err); goto fail; }
 	logkv("xnu: image vmlow", img.vmlow);
 	logkv("xnu: image size", img.vmhigh - img.vmlow);
